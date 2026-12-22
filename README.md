@@ -7,12 +7,18 @@
 **RPM 系（BCLinux / openEuler / CentOS）**
 
 ```bash
+手动下载
+rpm -ivh ztop.rpm
+或
 curl -fsSL -o /tmp/ztop.rpm https://github.com/Beihuan1770/ztop/releases/download/v0.1.0/ztop-0.1.0-1.x86_64.rpm && rpm -ivh /tmp/ztop.rpm
 ```
 
 **Debian 系（Ubuntu / Debian）**
 
 ```bash
+手动下载
+apt install ./ztop.deb
+或
 curl -fsSL -o /tmp/ztop.deb https://github.com/Beihuan1770/ztop/releases/download/v0.1.0/ztop_0.1.0-1_amd64.deb && dpkg -i /tmp/ztop.deb
 ```
 
