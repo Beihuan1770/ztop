@@ -79,6 +79,7 @@ type ProcInfo struct {
 	State   string // /proc/<pid>/stat 中的原始状态字母
 	StateCN string
 	Elapsed time.Duration
+	Name    string // 便于辨认的进程名：jar 文件名 / 脚本名 / 可执行文件基名 / comm
 	Cmd     string
 	Comm    string
 }
@@ -303,12 +304,13 @@ func (c *Collector) readProcs(dt float64, uptime time.Duration, memTotal uint64)
 		}
 		newPrev[pid] = procTimes{utime: ps.utime, stime: ps.stime}
 
-		cmd := readCmdline(pid)
+		args := readCmdlineArgs(pid)
 		comm := sanitizeText(ps.comm)
+		cmd := sanitizeText(strings.Join(args, " "))
 		if cmd == "" {
 			cmd = "[" + comm + "]"
 		}
-		cmd = sanitizeText(cmd)
+		name := sanitizeText(procDisplayName(args, comm))
 
 		rss := rssKB * 1024
 		var memPct float64
@@ -325,6 +327,7 @@ func (c *Collector) readProcs(dt float64, uptime time.Duration, memTotal uint64)
 			State:   ps.state,
 			StateCN: stateCN(ps.state),
 			Elapsed: time.Duration(elapsedSec * float64(time.Second)),
+			Name:    name,
 			Cmd:     cmd,
 			Comm:    comm,
 		})
@@ -412,20 +415,123 @@ func readProcStatus(pid int) (uid int, rssKB uint64, ok bool) {
 	return uid, rssKB, true
 }
 
-// readCmdline 读取 /proc/<pid>/cmdline，NUL 分隔转空格。
-func readCmdline(pid int) string {
+// readCmdlineArgs 读取 /proc/<pid>/cmdline，返回参数列表。
+func readCmdlineArgs(pid int) []string {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
 	if err != nil || len(data) == 0 {
-		return ""
+		return nil
 	}
 	parts := strings.Split(string(data), "\x00")
-	out := make([]string, 0, len(parts))
+	args := make([]string, 0, len(parts))
 	for _, p := range parts {
 		if p != "" {
-			out = append(out, p)
+			args = append(args, p)
 		}
 	}
-	return strings.Join(out, " ")
+	return args
+}
+
+// procDisplayName 推算便于辨认的进程名：
+//   - java：优先取 -jar 后的 jar 文件名，否则取主类名
+//   - python / node：取脚本文件名
+//   - 其它：取 argv[0] 的基名
+//   - 无命令行（内核线程、僵尸）用 comm
+func procDisplayName(args []string, comm string) string {
+	if len(args) == 0 {
+		return comm
+	}
+	base := filepath.Base(args[0])
+	lower := strings.ToLower(base)
+	// 通过自定义 glibc 加载器启动的情况：
+	// ld-linux-x86-64.so.2 --library-path ... /data/apps/jdk21/bin/java ... drone-x.jar
+	if isLoader(lower) {
+		for i := 1; i < len(args); i++ {
+			if strings.ToLower(filepath.Base(args[i])) == "java" {
+				if name := javaMainName(args[i+1:]); name != "" {
+					return name
+				}
+			}
+		}
+	}
+	switch {
+	case lower == "java":
+		if name := javaMainName(args[1:]); name != "" {
+			return name
+		}
+		return comm
+	case strings.HasPrefix(lower, "python") || lower == "node" || lower == "nodejs":
+		if name := scriptArgName(args[1:]); name != "" {
+			return name
+		}
+		return comm
+	}
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return comm
+	}
+	return base
+}
+
+// isLoader 判断可执行文件名是否为动态链接加载器。
+func isLoader(name string) bool {
+	return strings.HasPrefix(name, "ld-linux") ||
+		strings.HasPrefix(name, "ld-musl") ||
+		name == "ld.so" ||
+		strings.HasPrefix(name, "ld.so.")
+}
+
+// javaMainName 从 java 的启动参数里取 jar 文件名（优先）或主类名。
+func javaMainName(args []string) string {
+	// 真实环境里 -jar 后面可能先跟一串 -D 参数，jar 文件在最后（如
+	// `java -D... -jar -Dspring... -Xmx512m drone-gateway.jar`），
+	// 所以优先取最后一个以 .jar 结尾的参数。
+	jarName := ""
+	for _, a := range args {
+		if strings.HasSuffix(strings.ToLower(a), ".jar") {
+			jarName = a
+		}
+	}
+	if jarName != "" {
+		return filepath.Base(jarName)
+	}
+	// 没有 .jar：跳过选项（含 -cp 的值），第一个非选项参数视为主类。
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch a {
+		case "-cp", "-classpath", "--class-path":
+			i++ // 跳过 classpath 值
+		case "-m", "--module":
+			if i+1 < len(args) {
+				return args[i+1]
+			}
+			return ""
+		default:
+			if !strings.HasPrefix(a, "-") {
+				return a // 主类名
+			}
+		}
+	}
+	return ""
+}
+
+// scriptArgName 从 python/node 的参数里取脚本文件名。
+func scriptArgName(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-m" {
+			if i+1 < len(args) {
+				return args[i+1]
+			}
+			return ""
+		}
+		if a == "-c" || a == "-e" || a == "--eval" {
+			return ""
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		return filepath.Base(a)
+	}
+	return ""
 }
 
 // readCPUStats 解析 /proc/stat 中的 cpu 行，返回 name -> 累计时间。

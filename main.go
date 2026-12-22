@@ -8,7 +8,7 @@ import (
 )
 
 // version 是版本号唯一来源（发布时更新此处）。
-var version = "v0.1.0"
+var version = "v0.1.2"
 
 func main() {
 	versionFlag := flag.Bool("version", false, "显示版本号")

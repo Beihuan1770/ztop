@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
+	runewidth "github.com/mattn/go-runewidth"
 )
 
 const (
@@ -82,6 +83,9 @@ type Model struct {
 	selected int
 	offset   int
 
+	cmdOffset int // 选中进程命令列的横向滚动偏移（显示列数）
+	selPID    int // 当前选中进程的 PID，刷新时用于保持选中
+
 	searchMode  bool
 	searchInput string
 	searchTerm  string
@@ -105,8 +109,26 @@ func (m *Model) applySnapshot(snap Snapshot, history []TrendPoint) {
 	m.err = nil
 	m.snap = snap
 	m.history = history
+	prevPID := m.selPID
 	m.recompute()
+	if prevPID != 0 {
+		for i := range m.procs {
+			if m.procs[i].PID == prevPID {
+				m.selected = i
+				break
+			}
+		}
+	}
 	m.ensureVisible()
+	if len(m.procs) == 0 {
+		m.selPID = 0
+		m.cmdOffset = 0
+	} else {
+		if m.procs[m.selected].PID != prevPID {
+			m.cmdOffset = 0
+		}
+		m.selPID = m.procs[m.selected].PID
+	}
 }
 
 func (m *Model) handleResize(w, h int) {
@@ -165,11 +187,31 @@ func (m *Model) handleKey(ev keyEvent) bool {
 			if m.selected > 0 {
 				m.selected--
 				m.ensureVisible()
+				m.selectionChanged()
 			}
 		case keyDown:
 			if m.selected < len(m.procs)-1 {
 				m.selected++
 				m.ensureVisible()
+				m.selectionChanged()
+			}
+		case keyLeft:
+			if m.cmdOffset > 0 {
+				m.cmdOffset -= cmdScrollStep
+				if m.cmdOffset < 0 {
+					m.cmdOffset = 0
+				}
+			}
+		case keyRight:
+			if m.selected >= 0 && m.selected < len(m.procs) {
+				total := runewidth.StringWidth(m.procs[m.selected].Cmd)
+				maxOff := total - m.cmdWidth()
+				if maxOff > 0 && m.cmdOffset < maxOff {
+					m.cmdOffset += cmdScrollStep
+					if m.cmdOffset > maxOff {
+						m.cmdOffset = maxOff
+					}
+				}
 			}
 		case keyPgUp:
 			m.selected -= m.listRows()
@@ -177,6 +219,7 @@ func (m *Model) handleKey(ev keyEvent) bool {
 				m.selected = 0
 			}
 			m.ensureVisible()
+			m.selectionChanged()
 		case keyPgDown:
 			m.selected += m.listRows()
 			if n := len(m.procs) - 1; m.selected > n {
@@ -186,14 +229,17 @@ func (m *Model) handleKey(ev keyEvent) bool {
 				m.selected = 0
 			}
 			m.ensureVisible()
+			m.selectionChanged()
 		case keyHome:
 			m.selected = 0
 			m.ensureVisible()
+			m.selectionChanged()
 		case keyEnd:
 			if n := len(m.procs); n > 0 {
 				m.selected = n - 1
 			}
 			m.ensureVisible()
+			m.selectionChanged()
 		case keyEsc:
 			if m.searchTerm != "" {
 				m.searchInput = ""
@@ -236,20 +282,24 @@ func (m *Model) handleKey(ev keyEvent) bool {
 		if m.selected > 0 {
 			m.selected--
 			m.ensureVisible()
+			m.selectionChanged()
 		}
 	case 'j':
 		if m.selected < len(m.procs)-1 {
 			m.selected++
 			m.ensureVisible()
+			m.selectionChanged()
 		}
 	case 'g':
 		m.selected = 0
 		m.ensureVisible()
+		m.selectionChanged()
 	case 'G':
 		if n := len(m.procs); n > 0 {
 			m.selected = n - 1
 		}
 		m.ensureVisible()
+		m.selectionChanged()
 	}
 	return false
 }
@@ -304,6 +354,17 @@ func (m *Model) resetSelection() {
 	m.selected = 0
 	m.offset = 0
 	m.ensureVisible()
+	m.selectionChanged()
+}
+
+// selectionChanged 在选中行变化后重置命令列横向滚动，并记录选中 PID。
+func (m *Model) selectionChanged() {
+	m.cmdOffset = 0
+	if m.selected >= 0 && m.selected < len(m.procs) {
+		m.selPID = m.procs[m.selected].PID
+	} else {
+		m.selPID = 0
+	}
 }
 
 func (m *Model) ensureVisible() {
@@ -343,12 +404,56 @@ func (m Model) listRows() int {
 	return rows
 }
 
+const cmdScrollStep = 8
+
+// nameWidth 是「进程名」列宽度：保证命令列至少 18 列，进程名列 8~32 列。
+func (m Model) nameWidth() int {
+	nw := m.width - fixedColsWidth - 1 - 18
+	if nw > 32 {
+		nw = 32
+	}
+	if nw < 8 {
+		nw = 8
+	}
+	return nw
+}
+
 func (m Model) cmdWidth() int {
-	cw := m.width - fixedColsWidth
-	if cw < 8 {
-		cw = 8
+	cw := m.width - fixedColsWidth - 1 - m.nameWidth()
+	if cw < 6 {
+		cw = 6
 	}
 	return cw
+}
+
+// sliceByWidth 从 s 中按显示列截取 [start, start+width) 的内容（中文按 2 列计算）。
+func sliceByWidth(s string, start, width int) string {
+	if start < 0 {
+		start = 0
+	}
+	if width <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	col := 0
+	for _, r := range s {
+		rw := runewidth.RuneWidth(r)
+		if col+rw <= start {
+			col += rw
+			continue
+		}
+		if col < start {
+			// 宽字符跨过起始边界，跳过
+			col += rw
+			continue
+		}
+		if col-start+rw > width {
+			break
+		}
+		b.WriteRune(r)
+		col += rw
+	}
+	return b.String()
 }
 
 // fitLine 按终端显示宽度裁剪并补满空格。
@@ -578,6 +683,7 @@ func (m Model) renderProcHeader() string {
 }
 
 func (m Model) renderTableHeader() string {
+	nameW := m.nameWidth()
 	cmdW := m.cmdWidth()
 	line := " " +
 		padCell("PID", colPID, true) + " " +
@@ -586,6 +692,7 @@ func (m Model) renderTableHeader() string {
 		padCell("内存", colMem, true) + " " +
 		padCell("状态", colState, false) + " " +
 		padCell("运行时长", colTime, false) + " " +
+		padCell("进程名", nameW, false) + " " +
 		padCell("命令", cmdW, false)
 	return headerStyle.Render(fitLine(line, m.width))
 }
@@ -618,9 +725,10 @@ func (m Model) renderProcRows() []string {
 	if end > len(m.procs) {
 		end = len(m.procs)
 	}
+	nameW := m.nameWidth()
 	cmdW := m.cmdWidth()
 	for i := start; i < end; i++ {
-		out = append(out, m.procRow(m.procs[i], i == m.selected, cmdW))
+		out = append(out, m.procRow(m.procs[i], i == m.selected, nameW, cmdW))
 	}
 	for len(out) < rows {
 		out = append(out, "")
@@ -628,8 +736,12 @@ func (m Model) renderProcRows() []string {
 	return out
 }
 
-func (m Model) procRow(p ProcInfo, selected bool, cmdW int) string {
+func (m Model) procRow(p ProcInfo, selected bool, nameW, cmdW int) string {
 	if selected {
+		cmdText := p.Cmd
+		if m.cmdOffset > 0 {
+			cmdText = sliceByWidth(p.Cmd, m.cmdOffset, cmdW)
+		}
 		plain := " " +
 			padCell(strconv.Itoa(p.PID), colPID, true) + " " +
 			padCell(p.User, colUser, false) + " " +
@@ -637,7 +749,8 @@ func (m Model) procRow(p ProcInfo, selected bool, cmdW int) string {
 			padCell(formatBytes(p.RSS), colMem, true) + " " +
 			padCell(p.StateCN, colState, false) + " " +
 			padCell(formatElapsed(p.Elapsed), colTime, false) + " " +
-			padCell(p.Cmd, cmdW, false)
+			padCell(p.Name, nameW, false) + " " +
+			padCell(cmdText, cmdW, false)
 		return selectedStyle.Render(fitLine(plain, m.width))
 	}
 
@@ -665,6 +778,7 @@ func (m Model) procRow(p ProcInfo, selected bool, cmdW int) string {
 		memStyle.Render(padCell(formatBytes(p.RSS), colMem, true)) + " " +
 		stateStyle.Render(padCell(p.StateCN, colState, false)) + " " +
 		dimStyle.Render(padCell(formatElapsed(p.Elapsed), colTime, false)) + " " +
+		normalStyle.Render(padCell(p.Name, nameW, false)) + " " +
 		normalStyle.Render(padCell(p.Cmd, cmdW, false))
 	return fitLine(line, m.width)
 }
@@ -685,6 +799,7 @@ func (m Model) renderFooter() string {
 		keyStyle.Render("i") + " PID",
 		keyStyle.Render("f") + " 筛选",
 		keyStyle.Render("↑↓") + " 选择",
+		keyStyle.Render("←→") + " 命令",
 		keyStyle.Render("r") + " 刷新",
 		keyStyle.Render("?") + " 帮助",
 		keyStyle.Render("q") + " 退出",
@@ -705,6 +820,7 @@ func (m Model) renderHelp() string {
 		"   f            切换筛选：全部 → 高占用 → 僵尸进程",
 		"   ↑ / k        向上选择",
 		"   ↓ / j        向下选择",
+		"   ← / →        左右滚动查看选中进程的完整命令",
 		"   PgUp / PgDn  翻页",
 		"   g / G        跳到顶部 / 底部",
 		"   Esc          清空搜索",
@@ -766,7 +882,8 @@ func printOnce(snap Snapshot, topN int) {
 		padCell("内存", colMem, true) + " " +
 		padCell("状态", colState, false) + " " +
 		padCell("运行时长", colTime, false) + " " +
-		padCell("命令", 60, false))
+		padCell("进程名", 24, false) + " " +
+		"命令")
 	for i := 0; i < n; i++ {
 		p := procs[i]
 		fmt.Println(" " +
@@ -776,6 +893,7 @@ func printOnce(snap Snapshot, topN int) {
 			padCell(formatBytes(p.RSS), colMem, true) + " " +
 			padCell(p.StateCN, colState, false) + " " +
 			padCell(formatElapsed(p.Elapsed), colTime, false) + " " +
+			padCell(p.Name, 24, false) + " " +
 			p.Cmd)
 	}
 }

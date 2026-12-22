@@ -57,6 +57,8 @@ const (
 	keyRune keyKind = iota
 	keyUp
 	keyDown
+	keyLeft
+	keyRight
 	keyPgUp
 	keyPgDown
 	keyHome
@@ -231,6 +233,10 @@ func mapSeq(seq string) (keyEvent, bool) {
 		return keyEvent{kind: keyUp}, true
 	case "\x1b[B", "\x1bOB":
 		return keyEvent{kind: keyDown}, true
+	case "\x1b[D", "\x1bOD":
+		return keyEvent{kind: keyLeft}, true
+	case "\x1b[C", "\x1bOC":
+		return keyEvent{kind: keyRight}, true
 	case "\x1b[5~":
 		return keyEvent{kind: keyPgUp}, true
 	case "\x1b[6~":

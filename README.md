@@ -7,21 +7,44 @@
 **RPM 系（BCLinux / openEuler / CentOS）**
 
 ```bash
-手动下载：
-wget https://github.com/Beihuan1770/ztop/releases/download/v0.1.0/ztop-0.1.0-1.x86_64.rpm
-rpm -ivh ztop.rpm
-
+wget https://github.com/Beihuan1770/ztop/releases/download/v0.1.2/ztop-0.1.2-1.x86_64.rpm
+rpm -ivh ztop-0.1.2-1.x86_64.rpm
 ```
 
 **Debian 系（Ubuntu / Debian）**
 
 ```bash
-手动下载
-wget https://github.com/Beihuan1770/ztop/releases/download/v0.1.0/ztop-0.1.0-1.x86_64.rpm
-apt install ./ztop.deb
+wget https://github.com/Beihuan1770/ztop/releases/download/v0.1.2/ztop_0.1.2-1_amd64.deb
+apt install ./ztop_0.1.2-1_amd64.deb
 ```
 
 非 root 用户请在命令前加 `sudo`。
+
+## 升级
+
+直接覆盖升级，**无需先卸载**。
+
+**RPM 系**
+
+```bash
+wget https://github.com/Beihuan1770/ztop/releases/download/v0.1.2/ztop-0.1.2-1.x86_64.rpm
+rpm -Uvh ztop-0.1.2-1.x86_64.rpm
+```
+
+**Debian 系**
+
+```bash
+wget https://github.com/Beihuan1770/ztop/releases/download/v0.1.2/ztop_0.1.2-1_amd64.deb
+apt install ./ztop_0.1.2-1_amd64.deb
+```
+
+说明：`rpm -Uvh` 未安装时会安装，已安装旧版本时会直接升级；`apt install ./xxx.deb` 同样会覆盖升级。
+
+升级后验证版本：
+
+```bash
+ztop --version
+```
 
 卸载：
 
@@ -50,6 +73,7 @@ ztop --version       # 显示版本号
 | `i` | 按 PID 排序 |
 | `f` | 筛选：全部 → 高占用 → 僵尸进程 |
 | `↑` / `↓`（或 `k` / `j`） | 选择进程 |
+| `←` / `→` | 左右滚动查看选中进程的完整命令 |
 | `PgUp` / `PgDn` | 翻页 |
 | `g` / `G` | 跳到顶部 / 底部 |
 | `Esc` | 清空搜索 |
