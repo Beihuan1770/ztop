@@ -1,0 +1,4 @@
+# 构建产物与安装包（发版时作为 Release 附件上传）
+dist/
+ztop-linux-amd64
+*.exe

@@ -1,0 +1,24 @@
+name: ztop
+arch: amd64
+platform: linux
+version: "0.1.0"
+release: "1"
+section: utils
+priority: optional
+maintainer: "ztop <root@localhost>"
+vendor: "ztop"
+license: "Proprietary"
+description: |
+  ztop —— 中文终端进程与资源监控工具（只读）。
+  类 top 的中文交互界面：CPU/内存/磁盘/网络总览、60 点趋势图、
+  进程搜索、CPU/内存/PID 排序与高占用/僵尸筛选。
+  只读模式，不会结束或修改任何进程。
+contents:
+  - src: ztop-linux-amd64
+    dst: /usr/bin/ztop
+    file_info:
+      mode: 0755
+  - src: README.md
+    dst: /usr/share/doc/ztop/README.md
+    file_info:
+      mode: 0644
