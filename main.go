@@ -4,15 +4,18 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 )
 
 // version 是版本号唯一来源（发布时更新此处）。
-var version = "v0.1.2"
+var version = "v0.1.7"
 
 func main() {
 	versionFlag := flag.Bool("version", false, "显示版本号")
 	once := flag.Bool("once", false, "输出一帧纯文本快照后退出（无需交互终端）")
+	jsonOut := flag.Bool("json", false, "以 JSON 格式输出一帧快照后退出")
+	filterExpr := flag.String("filter", "", "配合 --once / --json 过滤进程：high | zombie | java | 关键字（匹配进程名/命令/用户/PID）")
 	interval := flag.Duration("interval", 2*time.Second, "刷新间隔")
 	topN := flag.Int("top", 15, "配合 --once 使用，显示的进程数量")
 
@@ -36,7 +39,7 @@ func main() {
 	c := NewCollector()
 	c.Prime()
 
-	if *once {
+	if *once || *jsonOut {
 		// 等一小段，让 /proc/stat 与进程时间产生可计算的差值
 		time.Sleep(400 * time.Millisecond)
 		snap, err := c.Collect()
@@ -44,7 +47,14 @@ func main() {
 			fmt.Fprintln(os.Stderr, "采集失败：", err)
 			os.Exit(1)
 		}
-		printOnce(snap, *topN)
+		if e := strings.TrimSpace(*filterExpr); e != "" {
+			snap.Procs = filterProcs(snap.Procs, e)
+		}
+		if *jsonOut {
+			printJSON(snap)
+		} else {
+			printOnce(snap, *topN)
+		}
 		return
 	}
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,15 +13,19 @@ import (
 )
 
 const (
-	colPID   = 6
-	colUser  = 8
+	colPID   = 8
+	colUser  = 12
 	colCPU   = 7
 	colMem   = 9
 	colState = 8
 	colTime  = 11
+	colPort  = 11
 
 	// 前导 1 空格 + 6 列各自后面的分隔空格 + 6 个固定列宽
 	fixedColsWidth = 1 + colPID + 1 + colUser + 1 + colCPU + 1 + colMem + 1 + colState + 1 + colTime + 1
+
+	// 终端宽度达到该值时显示「端口」列，否则只在详情面板中显示端口
+	portColMinWidth = 110
 )
 
 var (
@@ -62,6 +67,7 @@ const (
 	filterAll filterMode = iota
 	filterHigh
 	filterZombie
+	filterJava
 )
 
 // Model 是界面状态。
@@ -89,6 +95,13 @@ type Model struct {
 	searchMode  bool
 	searchInput string
 	searchTerm  string
+
+	treeMode   bool            // 进程树视图
+	treePrefix map[int]string  // PID -> 树形前缀
+
+	showDetail bool // 进程详情面板
+	detailPID  int
+	detail     ProcDetail
 
 	showHelp bool
 	err      error
@@ -129,6 +142,32 @@ func (m *Model) applySnapshot(snap Snapshot, history []TrendPoint) {
 		}
 		m.selPID = m.procs[m.selected].PID
 	}
+	if m.showDetail && m.detailPID != 0 {
+		if p, ok := m.findProcByPID(m.detailPID); ok {
+			m.detail = readProcDetail(p, snap.Time)
+		}
+	}
+}
+
+// findProcByPID 在最新快照中按 PID 查找进程。
+func (m *Model) findProcByPID(pid int) (ProcInfo, bool) {
+	for i := range m.snap.Procs {
+		if m.snap.Procs[i].PID == pid {
+			return m.snap.Procs[i], true
+		}
+	}
+	return ProcInfo{}, false
+}
+
+// openDetail 打开当前选中进程的详情面板。
+func (m *Model) openDetail() {
+	if m.selected < 0 || m.selected >= len(m.procs) {
+		return
+	}
+	p := m.procs[m.selected]
+	m.detailPID = p.PID
+	m.detail = readProcDetail(p, m.snap.Time)
+	m.showDetail = true
 }
 
 func (m *Model) handleResize(w, h int) {
@@ -144,6 +183,16 @@ func (m *Model) handleKey(ev keyEvent) bool {
 			return true
 		}
 		m.showHelp = false
+		return false
+	}
+
+	if m.showDetail {
+		if ev.kind == keyCtrlC {
+			return true
+		}
+		if ev.kind == keyEnter || ev.kind == keyEsc || (ev.kind == keyRune && ev.r == 'q') {
+			m.showDetail = false
+		}
 		return false
 	}
 
@@ -213,6 +262,8 @@ func (m *Model) handleKey(ev keyEvent) bool {
 					}
 				}
 			}
+		case keyEnter:
+			m.openDetail()
 		case keyPgUp:
 			m.selected -= m.listRows()
 			if m.selected < 0 {
@@ -257,22 +308,32 @@ func (m *Model) handleKey(ev keyEvent) bool {
 	case '?':
 		m.showHelp = true
 	case 'c':
+		m.treeMode = false
 		m.sortBy = sortCPU
 		m.recompute()
 		m.resetSelection()
 	case 'm':
+		m.treeMode = false
 		m.sortBy = sortMem
 		m.recompute()
 		m.resetSelection()
 	case 'i':
+		m.treeMode = false
 		m.sortBy = sortPID
 		m.recompute()
 		m.resetSelection()
 	case 'f':
-		m.filter = (m.filter + 1) % 3
+		m.treeMode = false
+		m.filter = (m.filter + 1) % 4
+		m.sortBy = sortCPU // 筛选后默认按 CPU 排序（top）
+		m.recompute()
+		m.resetSelection()
+	case 't':
+		m.treeMode = !m.treeMode
 		m.recompute()
 		m.resetSelection()
 	case '/':
+		m.treeMode = false
 		m.searchMode = true
 		m.searchInput = ""
 		m.searchTerm = ""
@@ -306,6 +367,11 @@ func (m *Model) handleKey(ev keyEvent) bool {
 
 // recompute 按当前搜索词、筛选条件和排序方式生成列表。
 func (m *Model) recompute() {
+	if m.treeMode {
+		m.procs, m.treePrefix = buildProcessTree(m.snap.Procs)
+		return
+	}
+	m.treePrefix = nil
 	term := strings.ToLower(strings.TrimSpace(m.searchTerm))
 	list := make([]ProcInfo, 0, len(m.snap.Procs))
 	for _, p := range m.snap.Procs {
@@ -316,6 +382,10 @@ func (m *Model) recompute() {
 			}
 		case filterZombie:
 			if p.State != "Z" {
+				continue
+			}
+		case filterJava:
+			if !strings.HasSuffix(strings.ToLower(p.Name), ".jar") {
 				continue
 			}
 		}
@@ -331,11 +401,18 @@ func (m *Model) recompute() {
 	}
 	switch m.sortBy {
 	case sortCPU:
+		// 按界面显示精度（1 位小数）比较 CPU，避免 0.0% 之间的隐藏小数导致每 2 秒刷新乱跳；
+		// 同值时按内存降序，再按 PID 升序，保证顺序稳定。
 		sort.SliceStable(list, func(i, j int) bool {
-			if list[i].CPU != list[j].CPU {
-				return list[i].CPU > list[j].CPU
+			ci := math.Round(list[i].CPU*10) / 10
+			cj := math.Round(list[j].CPU*10) / 10
+			if ci != cj {
+				return ci > cj
 			}
-			return list[i].RSS > list[j].RSS
+			if list[i].RSS != list[j].RSS {
+				return list[i].RSS > list[j].RSS
+			}
+			return list[i].PID < list[j].PID
 		})
 	case sortMem:
 		sort.SliceStable(list, func(i, j int) bool {
@@ -348,6 +425,71 @@ func (m *Model) recompute() {
 		sort.SliceStable(list, func(i, j int) bool { return list[i].PID < list[j].PID })
 	}
 	m.procs = list
+}
+
+// buildProcessTree 按父子关系展开为树形顺序，并返回每个 PID 的树形前缀。
+func buildProcessTree(procs []ProcInfo) ([]ProcInfo, map[int]string) {
+	byPID := make(map[int]ProcInfo, len(procs))
+	for _, p := range procs {
+		byPID[p.PID] = p
+	}
+	children := make(map[int][]ProcInfo)
+	var roots []ProcInfo
+	for _, p := range procs {
+		if p.PPID != 0 && p.PPID != p.PID {
+			if _, ok := byPID[p.PPID]; ok {
+				children[p.PPID] = append(children[p.PPID], p)
+				continue
+			}
+		}
+		roots = append(roots, p)
+	}
+	sortByPID := func(s []ProcInfo) {
+		sort.SliceStable(s, func(i, j int) bool { return s[i].PID < s[j].PID })
+	}
+	sortByPID(roots)
+	for k := range children {
+		sortByPID(children[k])
+	}
+
+	out := make([]ProcInfo, 0, len(procs))
+	prefix := make(map[int]string, len(procs))
+	var walk func(p ProcInfo, indent string, isLast, isRoot bool)
+	walk = func(p ProcInfo, indent string, isLast, isRoot bool) {
+		line := ""
+		childIndent := indent
+		if !isRoot {
+			if isLast {
+				line = indent + "└─ "
+				childIndent = indent + "   "
+			} else {
+				line = indent + "├─ "
+				childIndent = indent + "│  "
+			}
+		}
+		prefix[p.PID] = line
+		out = append(out, p)
+		ch := children[p.PID]
+		for i, c := range ch {
+			walk(c, childIndent, i == len(ch)-1, false)
+		}
+	}
+	for i, r := range roots {
+		walk(r, "", i == len(roots)-1, true)
+	}
+	return out, prefix
+}
+
+// portsText 把端口列表转成 "8080,9090" 形式。
+func portsText(ports []int) string {
+	if len(ports) == 0 {
+		return ""
+	}
+	ss := make([]string, len(ports))
+	for i, p := range ports {
+		ss[i] = strconv.Itoa(p)
+	}
+	return strings.Join(ss, ",")
 }
 
 func (m *Model) resetSelection() {
@@ -395,9 +537,26 @@ func (m *Model) ensureVisible() {
 	}
 }
 
-// listRows 为可见进程区行数；其余固定区域共 13 行，底部留 1 行余量。
+// shownDiskCount 是资源区显示的磁盘分区行数（最多 5 个，至少保留 1 行占位）。
+func (m Model) shownDiskCount() int {
+	n := len(m.snap.Disks)
+	if n > 5 {
+		n = 5
+	}
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+// resourceLineCount 为资源总览区行数：CPU + 内存 + 磁盘分区 + 网络。
+func (m Model) resourceLineCount() int {
+	return 3 + m.shownDiskCount()
+}
+
+// listRows 为可见进程区行数；固定区域 = 标题/分隔/资源/趋势/分隔/进程标题/表头/底栏 + 末尾留 1 行余量。
 func (m Model) listRows() int {
-	rows := m.height - 14
+	rows := m.height - 10 - m.resourceLineCount()
 	if rows < 3 {
 		rows = 3
 	}
@@ -406,9 +565,22 @@ func (m Model) listRows() int {
 
 const cmdScrollStep = 8
 
+// showPortCol 终端足够宽时在列表显示「端口」列。
+func (m Model) showPortCol() bool {
+	return m.width >= portColMinWidth
+}
+
+// fixedWidth 是除「进程名」「命令」外所有固定列加分隔空格的总宽度。
+func (m Model) fixedWidth() int {
+	if m.showPortCol() {
+		return fixedColsWidth + colPort + 1
+	}
+	return fixedColsWidth
+}
+
 // nameWidth 是「进程名」列宽度：保证命令列至少 18 列，进程名列 8~32 列。
 func (m Model) nameWidth() int {
-	nw := m.width - fixedColsWidth - 1 - 18
+	nw := m.width - m.fixedWidth() - 1 - 18
 	if nw > 32 {
 		nw = 32
 	}
@@ -419,7 +591,7 @@ func (m Model) nameWidth() int {
 }
 
 func (m Model) cmdWidth() int {
-	cw := m.width - fixedColsWidth - 1 - m.nameWidth()
+	cw := m.width - m.fixedWidth() - 1 - m.nameWidth()
 	if cw < 6 {
 		cw = 6
 	}
@@ -491,6 +663,9 @@ func (m Model) View() string {
 	if m.showHelp {
 		return m.renderHelp()
 	}
+	if m.showDetail {
+		return m.renderDetail()
+	}
 	lines := make([]string, 0, m.height)
 	lines = append(lines, m.renderTitle())
 	lines = append(lines, divider(m.width))
@@ -531,21 +706,46 @@ func (m Model) renderResources() []string {
 	if w < 82 {
 		barW = 10
 	}
-	out := make([]string, 0, 4)
+	out := make([]string, 0, m.resourceLineCount())
 
 	cpu := m.snap.CPU
-	warn := ""
+	cpuLvl := levelOf(cpu.Usage)
+	cpuWarn := ""
 	if cpu.Usage >= 90 {
-		warn = "CPU 过高"
+		cpuWarn = "CPU 过高"
 	} else if cpu.Usage >= 75 {
-		warn = "CPU 偏高"
+		cpuWarn = "CPU 偏高"
+	}
+	loadLvl := 0
+	loadWarn := ""
+	if cpu.Cores > 0 {
+		ratio := cpu.Load1 / float64(cpu.Cores)
+		if ratio >= 2 {
+			loadLvl = 2
+			loadWarn = "负载过高"
+		} else if ratio >= 1 {
+			loadLvl = 1
+			loadWarn = "负载偏高"
+		}
+	}
+	warnLvl := cpuLvl
+	if loadLvl > warnLvl {
+		warnLvl = loadLvl
+	}
+	cpuWarnText := cpuWarn
+	if loadWarn != "" {
+		if cpuWarnText != "" {
+			cpuWarnText += " / " + loadWarn
+		} else {
+			cpuWarnText = loadWarn
+		}
 	}
 	rest := fmt.Sprintf("%d 核   负载 %.2f %.2f %.2f", cpu.Cores, cpu.Load1, cpu.Load5, cpu.Load15)
-	out = append(out, fitLine(m.statRow("CPU", fmt.Sprintf("%.1f%%", cpu.Usage), cpu.Usage, barW, rest, warn), w))
+	out = append(out, fitLine(m.statRow("CPU", fmt.Sprintf("%.1f%%", cpu.Usage), cpu.Usage, barW, rest, cpuWarnText, warnLvl), w))
 
 	mem := m.snap.Mem
 	memPct := mem.UsedPct()
-	warn = ""
+	warn := ""
 	if memPct >= 90 {
 		warn = "内存紧张"
 	} else if memPct >= 75 {
@@ -553,18 +753,36 @@ func (m Model) renderResources() []string {
 	}
 	rest = fmt.Sprintf("%s / %s   Swap %s / %s",
 		formatBytes(mem.Used), formatBytes(mem.Total), formatBytes(mem.SwapUsed), formatBytes(mem.SwapTotal))
-	out = append(out, fitLine(m.statRow("内存", fmt.Sprintf("%.1f%%", memPct), memPct, barW, rest, warn), w))
+	out = append(out, fitLine(m.statRow("内存", fmt.Sprintf("%.1f%%", memPct), memPct, barW, rest, warn, levelOf(memPct)), w))
 
-	disk := m.snap.Disk
-	diskPct := disk.UsedPct()
-	warn = ""
-	if diskPct >= 90 {
-		warn = "磁盘将满"
-	} else if diskPct >= 75 {
-		warn = "磁盘偏高"
+	if len(m.snap.Disks) == 0 {
+		out = append(out, fitLine(" "+labelStyle.Render(padCell("磁盘", 5, false))+"  "+dimStyle.Render("--"), w))
+	} else {
+		disks := m.snap.Disks
+		extra := 0
+		if len(disks) > 5 {
+			extra = len(disks) - 5
+			disks = disks[:5]
+		}
+		for i, disk := range disks {
+			diskPct := disk.UsedPct()
+			warn = ""
+			if diskPct >= 90 {
+				warn = "磁盘将满"
+			} else if diskPct >= 75 {
+				warn = "磁盘偏高"
+			}
+			mount := disk.Mount
+			if mount == "/" {
+				mount = "根分区 /"
+			}
+			rest = fmt.Sprintf("%s / %s   %s", formatBytes(disk.Used), formatBytes(disk.Total), mount)
+			if i == len(disks)-1 && extra > 0 {
+				rest += fmt.Sprintf("   另有 %d 个分区未显示", extra)
+			}
+			out = append(out, fitLine(m.statRow("磁盘", fmt.Sprintf("%.1f%%", diskPct), diskPct, barW, rest, warn, levelOf(diskPct)), w))
+		}
 	}
-	rest = fmt.Sprintf("%s / %s   根分区 /", formatBytes(disk.Used), formatBytes(disk.Total))
-	out = append(out, fitLine(m.statRow("磁盘", fmt.Sprintf("%.1f%%", diskPct), diskPct, barW, rest, warn), w))
 
 	net := m.snap.Net
 	netLine := " " + labelStyle.Render(padCell("网络", 5, false)) + " " +
@@ -576,7 +794,7 @@ func (m Model) renderResources() []string {
 	return out
 }
 
-func (m Model) statRow(label, pctText string, pct float64, barW int, rest, warn string) string {
+func (m Model) statRow(label, pctText string, pct float64, barW int, rest, warn string, warnLvl int) string {
 	lvl := levelOf(pct)
 	var b strings.Builder
 	b.WriteString(" ")
@@ -589,7 +807,7 @@ func (m Model) statRow(label, pctText string, pct float64, barW int, rest, warn 
 	b.WriteString(rest)
 	if warn != "" {
 		b.WriteString("  ")
-		b.WriteString(levelStyle(lvl).Bold(true).Render("[" + warn + "]"))
+		b.WriteString(levelStyle(warnLvl).Bold(true).Render("[" + warn + "]"))
 	}
 	return b.String()
 }
@@ -660,12 +878,21 @@ func (m Model) renderTrends() []string {
 }
 
 func (m Model) renderProcHeader() string {
+	var left string
+	right := dimStyle.Render(fmt.Sprintf("共 %d 个 / 显示 %d 个", len(m.snap.Procs), len(m.procs)))
+	if m.treeMode {
+		left = labelStyle.Render(" 进程 · 进程树（按 PID）")
+		right = dimStyle.Render(fmt.Sprintf("共 %d 个", len(m.procs)))
+		return justify(left, right, m.width)
+	}
 	filterName := "全部"
 	switch m.filter {
 	case filterHigh:
 		filterName = "高占用"
 	case filterZombie:
 		filterName = "僵尸进程"
+	case filterJava:
+		filterName = "Java 服务"
 	}
 	sortName := "CPU"
 	switch m.sortBy {
@@ -674,8 +901,7 @@ func (m Model) renderProcHeader() string {
 	case sortPID:
 		sortName = "PID"
 	}
-	left := labelStyle.Render(fmt.Sprintf(" 进程 · %s · 按 %s 排序", filterName, sortName))
-	right := dimStyle.Render(fmt.Sprintf("共 %d 个 / 显示 %d 个", len(m.snap.Procs), len(m.procs)))
+	left = labelStyle.Render(fmt.Sprintf(" 进程 · %s · 按 %s 排序", filterName, sortName))
 	if term := strings.TrimSpace(m.searchTerm); term != "" {
 		right = yellowStyle.Render("搜索："+term+"  ") + right
 	}
@@ -686,14 +912,17 @@ func (m Model) renderTableHeader() string {
 	nameW := m.nameWidth()
 	cmdW := m.cmdWidth()
 	line := " " +
-		padCell("PID", colPID, true) + " " +
+		padCell("PID", colPID, false) + " " +
 		padCell("用户", colUser, false) + " " +
 		padCell("CPU", colCPU, true) + " " +
 		padCell("内存", colMem, true) + " " +
 		padCell("状态", colState, false) + " " +
 		padCell("运行时长", colTime, false) + " " +
-		padCell("进程名", nameW, false) + " " +
-		padCell("命令", cmdW, false)
+		padCell("进程名", nameW, false) + " "
+	if m.showPortCol() {
+		line += padCell("端口", colPort, false) + " "
+	}
+	line += padCell("命令", cmdW, false)
 	return headerStyle.Render(fitLine(line, m.width))
 }
 
@@ -710,8 +939,13 @@ func (m Model) renderProcRows() []string {
 	}
 	if len(m.procs) == 0 {
 		msg := "  没有匹配的进程"
-		if m.filter == filterZombie && strings.TrimSpace(m.searchTerm) == "" {
-			msg = "  当前没有僵尸进程"
+		if strings.TrimSpace(m.searchTerm) == "" {
+			switch m.filter {
+			case filterZombie:
+				msg = "  当前没有僵尸进程"
+			case filterJava:
+				msg = "  当前没有 Java 服务进程"
+			}
 		}
 		out = append(out, dimStyle.Render(msg))
 		for len(out) < rows {
@@ -737,20 +971,28 @@ func (m Model) renderProcRows() []string {
 }
 
 func (m Model) procRow(p ProcInfo, selected bool, nameW, cmdW int) string {
+	nameText := p.Name
+	if m.treeMode {
+		nameText = m.treePrefix[p.PID] + p.Name
+	}
+	portText := portsText(p.Ports)
 	if selected {
 		cmdText := p.Cmd
 		if m.cmdOffset > 0 {
 			cmdText = sliceByWidth(p.Cmd, m.cmdOffset, cmdW)
 		}
 		plain := " " +
-			padCell(strconv.Itoa(p.PID), colPID, true) + " " +
+			padCell(strconv.Itoa(p.PID), colPID, false) + " " +
 			padCell(p.User, colUser, false) + " " +
 			padCell(fmt.Sprintf("%.1f%%", p.CPU), colCPU, true) + " " +
 			padCell(formatBytes(p.RSS), colMem, true) + " " +
 			padCell(p.StateCN, colState, false) + " " +
 			padCell(formatElapsed(p.Elapsed), colTime, false) + " " +
-			padCell(p.Name, nameW, false) + " " +
-			padCell(cmdText, cmdW, false)
+			padCell(nameText, nameW, false) + " "
+		if m.showPortCol() {
+			plain += padCell(portText, colPort, false) + " "
+		}
+		plain += padCell(cmdText, cmdW, false)
 		return selectedStyle.Render(fitLine(plain, m.width))
 	}
 
@@ -772,14 +1014,17 @@ func (m Model) procRow(p ProcInfo, selected bool, nameW, cmdW int) string {
 	}
 
 	line := " " +
-		dimStyle.Render(padCell(strconv.Itoa(p.PID), colPID, true)) + " " +
+		dimStyle.Render(padCell(strconv.Itoa(p.PID), colPID, false)) + " " +
 		cyanStyle.Render(padCell(p.User, colUser, false)) + " " +
 		cpuStyle.Render(padCell(fmt.Sprintf("%.1f%%", p.CPU), colCPU, true)) + " " +
 		memStyle.Render(padCell(formatBytes(p.RSS), colMem, true)) + " " +
 		stateStyle.Render(padCell(p.StateCN, colState, false)) + " " +
 		dimStyle.Render(padCell(formatElapsed(p.Elapsed), colTime, false)) + " " +
-		normalStyle.Render(padCell(p.Name, nameW, false)) + " " +
-		normalStyle.Render(padCell(p.Cmd, cmdW, false))
+		normalStyle.Render(padCell(nameText, nameW, false)) + " "
+	if m.showPortCol() {
+		line += cyanStyle.Render(padCell(portText, colPort, false)) + " "
+	}
+	line += normalStyle.Render(padCell(p.Cmd, cmdW, false))
 	return fitLine(line, m.width)
 }
 
@@ -804,7 +1049,114 @@ func (m Model) renderFooter() string {
 		keyStyle.Render("?") + " 帮助",
 		keyStyle.Render("q") + " 退出",
 	}
+	if m.width >= 100 {
+		parts = append(parts,
+			keyStyle.Render("Enter")+" 详情",
+			keyStyle.Render("t")+" 树",
+		)
+	}
 	return fitLine(" "+strings.Join(parts, "  "), m.width)
+}
+
+func dashIfEmpty(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return s
+}
+
+// wrapByWidth 按显示宽度把字符串切成多行（中文按 2 列计算）。
+func wrapByWidth(s string, width int) []string {
+	if width <= 0 {
+		return []string{s}
+	}
+	if s == "" {
+		return []string{""}
+	}
+	var out []string
+	var cur strings.Builder
+	col := 0
+	for _, r := range s {
+		rw := runewidth.RuneWidth(r)
+		if col+rw > width && cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+			col = 0
+		}
+		cur.WriteRune(r)
+		col += rw
+	}
+	if cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+func formatStartTime(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.Format("2006-01-02 15:04:05")
+}
+
+// renderDetail 渲染进程详情面板（Esc / Enter 返回）。
+func (m Model) renderDetail() string {
+	d := m.detail
+	lines := []string{
+		"",
+		" " + labelStyle.Bold(true).Render(fmt.Sprintf("ztop 进程详情 · PID %d", d.PID)),
+		" " + dimStyle.Render(strings.Repeat("─", m.width-2)),
+	}
+	p, ok := m.findProcByPID(d.PID)
+	if !ok {
+		lines = append(lines, "  进程已退出或不存在")
+	} else {
+		valW := m.width - 16
+		if valW < 10 {
+			valW = 10
+		}
+		kv := func(k, v string) string {
+			return " " + dimStyle.Render(padCell(k, 12, false)) + " " + padCell(v, valW, false)
+		}
+		parent := strconv.Itoa(d.PPID)
+		if d.PPID > 0 {
+			if pp, ok := m.findProcByPID(d.PPID); ok {
+				parent = fmt.Sprintf("%d (%s)", d.PPID, pp.Name)
+			}
+		}
+		appPath := d.AppPath
+		if appPath != "" && !strings.HasPrefix(appPath, "/") && d.Cwd != "" {
+			appPath = strings.TrimRight(d.Cwd, "/") + "/" + appPath
+		}
+		lines = append(lines,
+			kv("进程名", p.Name),
+			kv("用户", fmt.Sprintf("%s (UID %d)", p.User, d.UID)),
+			kv("状态", fmt.Sprintf("%s · 线程数 %d", p.StateCN, d.Threads)),
+			kv("运行时长", fmt.Sprintf("%s · 启动于 %s", formatElapsed(p.Elapsed), formatStartTime(d.Start))),
+			kv("CPU", fmt.Sprintf("%.1f%%", p.CPU)),
+			kv("内存", fmt.Sprintf("%s (%.1f%%)", formatBytes(p.RSS), p.MemPct)),
+			kv("可执行文件", dashIfEmpty(d.Exe)),
+			kv("工作目录", dashIfEmpty(d.Cwd)),
+			kv("应用路径", dashIfEmpty(appPath)),
+			kv("监听端口", dashIfEmpty(portsText(d.Ports))),
+			kv("父进程", parent),
+			"",
+			" " + headerStyle.Render("命令行"),
+		)
+		for _, l := range wrapByWidth(p.Cmd, m.width-3) {
+			lines = append(lines, "   "+l)
+		}
+	}
+	lines = append(lines, "", " "+dimStyle.Render("Esc / Enter 返回"))
+	maxLines := m.height - 1
+	if len(lines) > maxLines {
+		lines = lines[:maxLines-1]
+		lines = append(lines, " "+dimStyle.Render("…（内容过长，已截断）"))
+	}
+	for i := range lines {
+		lines[i] = fitLine(lines[i], m.width)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (m Model) renderHelp() string {
@@ -817,10 +1169,12 @@ func (m Model) renderHelp() string {
 		"   c            按 CPU 占用排序",
 		"   m            按内存占用排序",
 		"   i            按 PID 排序",
-		"   f            切换筛选：全部 → 高占用 → 僵尸进程",
+		"   f            切换筛选：全部 → 高占用 → 僵尸进程 → Java 服务（按 CPU 排序）",
 		"   ↑ / k        向上选择",
 		"   ↓ / j        向下选择",
 		"   ← / →        左右滚动查看选中进程的完整命令",
+		"   Enter        查看选中进程详情（工作目录 / 端口 / 完整命令等）",
+		"   t            切换进程树视图（搜索 / 排序 / 筛选会自动返回列表）",
 		"   PgUp / PgDn  翻页",
 		"   g / G        跳到顶部 / 底部",
 		"   Esc          清空搜索",
@@ -833,6 +1187,8 @@ func (m Model) renderHelp() string {
 		"   · 趋势区展示最近一段时间的 CPU / 内存 / 网络（每 " + formatInterval(m.interval) + "一个点，最多 60 点）",
 		"   · 颜色含义：绿 = 正常，黄 = 偏高，红 = 异常",
 		"   · 高占用筛选条件：CPU ≥ 30% 或 内存占比 ≥ 10%",
+		"   · Java 服务筛选条件：进程名以 .jar 结尾",
+		"   · 终端宽度 ≥ 110 列时列表显示「端口」列（监听中的 TCP 端口），否则看详情面板",
 		"",
 		" " + dimStyle.Render("按任意键返回"),
 	}
@@ -859,8 +1215,17 @@ func printOnce(snap Snapshot, topN int) {
 	fmt.Printf("内存   %6.1f%%  %s / %s   Swap %s / %s\n",
 		snap.Mem.UsedPct(), formatBytes(snap.Mem.Used), formatBytes(snap.Mem.Total),
 		formatBytes(snap.Mem.SwapUsed), formatBytes(snap.Mem.SwapTotal))
-	fmt.Printf("磁盘   %6.1f%%  %s / %s   根分区 /\n",
-		snap.Disk.UsedPct(), formatBytes(snap.Disk.Used), formatBytes(snap.Disk.Total))
+	if len(snap.Disks) == 0 {
+		fmt.Printf("磁盘   --\n")
+	}
+	for _, d := range snap.Disks {
+		mount := d.Mount
+		if mount == "/" {
+			mount = "根分区 /"
+		}
+		fmt.Printf("磁盘   %6.1f%%  %s / %s   %s\n",
+			d.UsedPct(), formatBytes(d.Used), formatBytes(d.Total), mount)
+	}
 	fmt.Printf("网络   ↓ %s  ↑ %s   已建立连接 %d   累计收发 %s / %s\n",
 		formatRate(snap.Net.RxRate), formatRate(snap.Net.TxRate), snap.Net.Conns,
 		formatBytes(snap.Net.RxTotal), formatBytes(snap.Net.TxTotal))
@@ -876,24 +1241,26 @@ func printOnce(snap Snapshot, topN int) {
 	}
 	fmt.Printf("进程（按 CPU 排序，显示前 %d 个，共 %d 个）\n", n, len(procs))
 	fmt.Println(" " +
-		padCell("PID", colPID, true) + " " +
+		padCell("PID", colPID, false) + " " +
 		padCell("用户", colUser, false) + " " +
 		padCell("CPU", colCPU, true) + " " +
 		padCell("内存", colMem, true) + " " +
 		padCell("状态", colState, false) + " " +
 		padCell("运行时长", colTime, false) + " " +
 		padCell("进程名", 24, false) + " " +
+		padCell("端口", colPort, false) + " " +
 		"命令")
 	for i := 0; i < n; i++ {
 		p := procs[i]
 		fmt.Println(" " +
-			padCell(strconv.Itoa(p.PID), colPID, true) + " " +
+			padCell(strconv.Itoa(p.PID), colPID, false) + " " +
 			padCell(p.User, colUser, false) + " " +
 			padCell(fmt.Sprintf("%.1f%%", p.CPU), colCPU, true) + " " +
 			padCell(formatBytes(p.RSS), colMem, true) + " " +
 			padCell(p.StateCN, colState, false) + " " +
 			padCell(formatElapsed(p.Elapsed), colTime, false) + " " +
 			padCell(p.Name, 24, false) + " " +
+			padCell(portsText(p.Ports), colPort, false) + " " +
 			p.Cmd)
 	}
 }

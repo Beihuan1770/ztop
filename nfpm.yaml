@@ -1,7 +1,7 @@
 name: ztop
 arch: amd64
 platform: linux
-version: "0.1.2"
+version: "0.1.7"
 release: "1"
 section: utils
 priority: optional

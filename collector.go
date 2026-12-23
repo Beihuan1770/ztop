@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,8 +47,9 @@ func (m MemInfo) UsedPct() float64 {
 	return float64(m.Used) / float64(m.Total) * 100
 }
 
-// DiskInfo 是根分区磁盘使用情况（字节）。
+// DiskInfo 是某个挂载分区的磁盘使用情况（字节）。
 type DiskInfo struct {
+	Mount string
 	Total uint64
 	Used  uint64
 }
@@ -72,6 +74,7 @@ type NetInfo struct {
 // ProcInfo 是单个进程的采样信息。
 type ProcInfo struct {
 	PID     int
+	PPID    int // 父进程 PID
 	User    string
 	CPU     float64 // 单核为 100，多核可超过 100
 	RSS     uint64  // 常驻内存（字节）
@@ -80,8 +83,23 @@ type ProcInfo struct {
 	StateCN string
 	Elapsed time.Duration
 	Name    string // 便于辨认的进程名：jar 文件名 / 脚本名 / 可执行文件基名 / comm
+	AppPath string // jar / 脚本 / 可执行文件原始路径（详情面板用）
+	Ports   []int  // 正在监听的 TCP 端口
 	Cmd     string
 	Comm    string
+}
+
+// ProcDetail 是进程详情面板所需的扩展信息（按需读取）。
+type ProcDetail struct {
+	PID     int
+	PPID    int
+	Threads int
+	UID     int
+	Exe     string
+	Cwd     string
+	AppPath string
+	Ports   []int
+	Start   time.Time
 }
 
 // Snapshot 是一次完整采集的结果。
@@ -92,7 +110,7 @@ type Snapshot struct {
 	Uptime time.Duration
 	CPU    CPUSample
 	Mem    MemInfo
-	Disk   DiskInfo
+	Disks  []DiskInfo
 	Net    NetInfo
 	Procs  []ProcInfo
 }
@@ -218,7 +236,7 @@ func (c *Collector) Collect() (Snapshot, error) {
 
 	// 内存与磁盘
 	snap.Mem = readMemInfo()
-	snap.Disk = readDisk("/")
+	snap.Disks = readDisks()
 
 	// 网络
 	if rx, tx, ok := readNetBytes(); ok {
@@ -237,6 +255,12 @@ func (c *Collector) Collect() (Snapshot, error) {
 
 	// 进程
 	snap.Procs = c.readProcs(dt, snap.Uptime, snap.Mem.Total)
+	portMap := readProcPorts()
+	for i := range snap.Procs {
+		if ports, ok := portMap[snap.Procs[i].PID]; ok {
+			snap.Procs[i].Ports = ports
+		}
+	}
 
 	c.history = append(c.history, TrendPoint{
 		CPU: snap.CPU.Usage,
@@ -311,6 +335,7 @@ func (c *Collector) readProcs(dt float64, uptime time.Duration, memTotal uint64)
 			cmd = "[" + comm + "]"
 		}
 		name := sanitizeText(procDisplayName(args, comm))
+		appPath := sanitizeText(procAppPath(args))
 
 		rss := rssKB * 1024
 		var memPct float64
@@ -320,6 +345,7 @@ func (c *Collector) readProcs(dt float64, uptime time.Duration, memTotal uint64)
 
 		procs = append(procs, ProcInfo{
 			PID:     pid,
+			PPID:    ps.ppid,
 			User:    user,
 			CPU:     cpuPct,
 			RSS:     rss,
@@ -328,6 +354,7 @@ func (c *Collector) readProcs(dt float64, uptime time.Duration, memTotal uint64)
 			StateCN: stateCN(ps.state),
 			Elapsed: time.Duration(elapsedSec * float64(time.Second)),
 			Name:    name,
+			AppPath: appPath,
 			Cmd:     cmd,
 			Comm:    comm,
 		})
@@ -339,6 +366,7 @@ func (c *Collector) readProcs(dt float64, uptime time.Duration, memTotal uint64)
 type procStat struct {
 	comm       string
 	state      string
+	ppid       int
 	utime      uint64
 	stime      uint64
 	startTicks uint64
@@ -358,6 +386,7 @@ func parseProcStatLine(line string) (procStat, bool) {
 		return ps, false
 	}
 	ps.state = fields[0]
+	ps.ppid, _ = strconv.Atoi(fields[1])
 	ps.utime, _ = strconv.ParseUint(fields[11], 10, 64)
 	ps.stime, _ = strconv.ParseUint(fields[12], 10, 64)
 	ps.startTicks, _ = strconv.ParseUint(fields[19], 10, 64)
@@ -515,6 +544,14 @@ func javaMainName(args []string) string {
 
 // scriptArgName 从 python/node 的参数里取脚本文件名。
 func scriptArgName(args []string) string {
+	if p := scriptArgPath(args); p != "" {
+		return filepath.Base(p)
+	}
+	return ""
+}
+
+// scriptArgPath 从 python/node 的参数里取脚本原始路径。
+func scriptArgPath(args []string) string {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "-m" {
@@ -529,9 +566,171 @@ func scriptArgName(args []string) string {
 		if strings.HasPrefix(a, "-") {
 			continue
 		}
-		return filepath.Base(a)
+		return a
 	}
 	return ""
+}
+
+// lastJarArg 返回最后一个以 .jar 结尾的参数。
+func lastJarArg(args []string) string {
+	jar := ""
+	for _, a := range args {
+		if strings.HasSuffix(strings.ToLower(a), ".jar") {
+			jar = a
+		}
+	}
+	return jar
+}
+
+// procAppPath 返回 jar / 脚本 / 可执行文件的原始路径（详情面板展示用）。
+func procAppPath(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	base := strings.ToLower(filepath.Base(args[0]))
+	if isLoader(base) {
+		for i := 1; i < len(args); i++ {
+			if strings.ToLower(filepath.Base(args[i])) == "java" {
+				return lastJarArg(args[i+1:])
+			}
+		}
+		return ""
+	}
+	switch {
+	case base == "java":
+		return lastJarArg(args[1:])
+	case strings.HasPrefix(base, "python") || base == "node" || base == "nodejs":
+		return scriptArgPath(args[1:])
+	}
+	if strings.Contains(args[0], "/") {
+		return args[0]
+	}
+	return ""
+}
+
+// readProcDetail 按需读取进程详情（exe、cwd、线程数、UID、启动时间等）。
+func readProcDetail(p ProcInfo, refTime time.Time) ProcDetail {
+	d := ProcDetail{
+		PID:     p.PID,
+		PPID:    p.PPID,
+		AppPath: p.AppPath,
+		Ports:   p.Ports,
+	}
+	if link, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", p.PID)); err == nil {
+		d.Exe = sanitizeText(link)
+	}
+	if link, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", p.PID)); err == nil {
+		d.Cwd = sanitizeText(link)
+	}
+	if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", p.PID)); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			switch {
+			case strings.HasPrefix(line, "Uid:"):
+				fs := strings.Fields(line)
+				if len(fs) >= 2 {
+					d.UID, _ = strconv.Atoi(fs[1])
+				}
+			case strings.HasPrefix(line, "Threads:"):
+				fs := strings.Fields(line)
+				if len(fs) >= 2 {
+					d.Threads, _ = strconv.Atoi(fs[1])
+				}
+			}
+		}
+	}
+	if !refTime.IsZero() && p.Elapsed > 0 {
+		d.Start = refTime.Add(-p.Elapsed)
+	}
+	return d
+}
+
+// listenInodePorts 读取 /proc/net/tcp{,6} 中处于 LISTEN(0A) 的 socket inode -> 端口。
+func listenInodePorts() map[uint64]int {
+	out := make(map[uint64]int)
+	for _, name := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			fs := strings.Fields(line)
+			if len(fs) < 10 || fs[3] != "0A" {
+				continue
+			}
+			idx := strings.LastIndexByte(fs[1], ':')
+			if idx < 0 || idx+1 >= len(fs[1]) {
+				continue
+			}
+			port64, err := strconv.ParseUint(fs[1][idx+1:], 16, 16)
+			if err != nil {
+				continue
+			}
+			inode, err := strconv.ParseUint(fs[9], 10, 64)
+			if err != nil || inode == 0 {
+				continue
+			}
+			out[inode] = int(port64)
+		}
+	}
+	return out
+}
+
+// readProcPorts 把 LISTEN 端口映射到进程 PID（扫描 /proc/<pid>/fd 中的 socket inode）。
+func readProcPorts() map[int][]int {
+	out := make(map[int][]int)
+	inodePorts := listenInodePorts()
+	if len(inodePorts) == 0 {
+		return out
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return out
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		fdDir := filepath.Join("/proc", e.Name(), "fd")
+		fds, err := os.ReadDir(fdDir)
+		if err != nil || len(fds) == 0 {
+			continue
+		}
+		var ports []int
+		for _, fd := range fds {
+			link, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
+			if err != nil || !strings.HasPrefix(link, "socket:[") {
+				continue
+			}
+			inodeStr := strings.TrimSuffix(strings.TrimPrefix(link, "socket:["), "]")
+			inode, err := strconv.ParseUint(inodeStr, 10, 64)
+			if err != nil {
+				continue
+			}
+			port, ok := inodePorts[inode]
+			if !ok {
+				continue
+			}
+			dup := false
+			for _, ep := range ports {
+				if ep == port {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				ports = append(ports, port)
+			}
+		}
+		if len(ports) > 0 {
+			sort.Ints(ports)
+			out[pid] = ports
+		}
+	}
+	return out
 }
 
 // readCPUStats 解析 /proc/stat 中的 cpu 行，返回 name -> 累计时间。
@@ -672,16 +871,72 @@ func readMemInfo() MemInfo {
 	return mi
 }
 
-func readDisk(mount string) DiskInfo {
-	var d DiskInfo
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(mount, &st); err != nil {
-		return d
+// readDisks 从 /proc/mounts 读取真实块设备分区并统计用量，" / " 排最前。
+func readDisks() []DiskInfo {
+	mountSet := map[string]bool{}
+	if data, err := os.ReadFile("/proc/mounts"); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			fs := strings.Fields(line)
+			if len(fs) < 3 || !isRealFS(fs[2]) {
+				continue
+			}
+			mountSet[unescapeMount(fs[1])] = true
+		}
 	}
-	bsize := uint64(st.Bsize)
-	d.Total = st.Blocks * bsize
-	d.Used = (st.Blocks - st.Bfree) * bsize
-	return d
+	mounts := make([]string, 0, len(mountSet))
+	for m := range mountSet {
+		mounts = append(mounts, m)
+	}
+	sort.Slice(mounts, func(i, j int) bool {
+		if mounts[i] == "/" {
+			return true
+		}
+		if mounts[j] == "/" {
+			return false
+		}
+		return mounts[i] < mounts[j]
+	})
+
+	disks := make([]DiskInfo, 0, len(mounts))
+	var st syscall.Statfs_t
+	for _, m := range mounts {
+		if err := syscall.Statfs(m, &st); err != nil {
+			continue
+		}
+		bsize := uint64(st.Bsize)
+		d := DiskInfo{
+			Mount: m,
+			Total: st.Blocks * bsize,
+			Used:  (st.Blocks - st.Bfree) * bsize,
+		}
+		if d.Total == 0 {
+			continue
+		}
+		disks = append(disks, d)
+	}
+	if len(disks) == 0 {
+		if err := syscall.Statfs("/", &st); err == nil {
+			bsize := uint64(st.Bsize)
+			disks = append(disks, DiskInfo{
+				Mount: "/",
+				Total: st.Blocks * bsize,
+				Used:  (st.Blocks - st.Bfree) * bsize,
+			})
+		}
+	}
+	return disks
+}
+
+func isRealFS(fstype string) bool {
+	switch fstype {
+	case "ext2", "ext3", "ext4", "xfs", "btrfs", "vfat", "f2fs", "jfs", "zfs", "ntfs", "ntfs3", "reiserfs":
+		return true
+	}
+	return false
+}
+
+func unescapeMount(s string) string {
+	return strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(s)
 }
 
 // readNetBytes 累加所有非 lo 网卡的收发字节数。
