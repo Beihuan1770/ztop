@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 	runewidth "github.com/mattn/go-runewidth"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -96,8 +98,8 @@ type Model struct {
 	searchInput string
 	searchTerm  string
 
-	treeMode   bool            // 进程树视图
-	treePrefix map[int]string  // PID -> 树形前缀
+	treeMode   bool           // 进程树视图
+	treePrefix map[int]string // PID -> 树形前缀
 
 	showDetail bool // 进程详情面板
 	detailPID  int
@@ -105,6 +107,20 @@ type Model struct {
 
 	showHelp bool
 	err      error
+
+	// 结束进程确认框（大写 K 唤起）
+	showKill bool
+	killPID  int
+	killName string
+	killUser string
+	killCPU  float64
+	killMem  string
+	killCmd  string
+
+	// 操作结果提示（底栏显示，下一次按键或约 2 秒后自动消失）
+	notice    string
+	noticeErr bool
+	noticeAt  time.Time
 }
 
 // NewModel 创建界面模型（默认 100x30，真实终端尺寸由调用方设置）。
@@ -120,6 +136,9 @@ func NewModel(c *Collector, interval time.Duration, version string) *Model {
 
 func (m *Model) applySnapshot(snap Snapshot, history []TrendPoint) {
 	m.err = nil
+	if m.notice != "" && time.Since(m.noticeAt) > 2*time.Second {
+		m.notice = ""
+	}
 	m.snap = snap
 	m.history = history
 	prevPID := m.selPID
@@ -170,6 +189,59 @@ func (m *Model) openDetail() {
 	m.showDetail = true
 }
 
+// requestKill 为当前选中的进程弹出结束确认框；受保护的进程直接提示、不弹框。
+func (m *Model) requestKill() {
+	if m.selected < 0 || m.selected >= len(m.procs) {
+		return
+	}
+	p := m.procs[m.selected]
+	switch {
+	case p.PID <= 1:
+		m.setNotice(fmt.Sprintf("PID %d 是系统初始化进程，禁止结束", p.PID), true)
+		return
+	case p.PID == os.Getpid():
+		m.setNotice("不能结束 ztop 自身", true)
+		return
+	case p.State == "Z":
+		m.setNotice(fmt.Sprintf("PID %d 是僵尸进程，需处理其父进程", p.PID), true)
+		return
+	case p.Cmd == "["+p.Comm+"]":
+		m.setNotice(fmt.Sprintf("PID %d（%s）是内核线程，不能结束", p.PID, p.Name), true)
+		return
+	}
+	m.showKill = true
+	m.killPID = p.PID
+	m.killName = p.Name
+	m.killUser = p.User
+	m.killCPU = p.CPU
+	m.killMem = fmt.Sprintf("%s (%.1f%%)", formatBytes(p.RSS), p.MemPct)
+	m.killCmd = p.Cmd
+}
+
+// confirmKill 向确认框锁定的 PID 发送 SIGTERM。
+func (m *Model) confirmKill() {
+	pid, name := m.killPID, m.killName
+	m.showKill = false
+	if err := unix.Kill(pid, unix.SIGTERM); err != nil {
+		reason := err.Error()
+		switch err {
+		case unix.EPERM:
+			reason = "无权限（仅 root 或进程属主可结束）"
+		case unix.ESRCH:
+			reason = "进程已退出"
+		}
+		m.setNotice(fmt.Sprintf("结束进程失败：%s（PID %d %s）", reason, pid, name), true)
+		return
+	}
+	m.setNotice(fmt.Sprintf("已向 PID %d（%s）发送 SIGTERM(15)", pid, name), false)
+}
+
+func (m *Model) setNotice(msg string, isErr bool) {
+	m.notice = msg
+	m.noticeErr = isErr
+	m.noticeAt = time.Now()
+}
+
 func (m *Model) handleResize(w, h int) {
 	m.width = w
 	m.height = h
@@ -178,6 +250,7 @@ func (m *Model) handleResize(w, h int) {
 
 // handleKey 处理一次按键，返回 true 表示退出程序。
 func (m *Model) handleKey(ev keyEvent) bool {
+	m.notice = ""
 	if m.showHelp {
 		if ev.kind == keyCtrlC || (ev.kind == keyRune && ev.r == 'q') {
 			return true
@@ -192,6 +265,25 @@ func (m *Model) handleKey(ev keyEvent) bool {
 		}
 		if ev.kind == keyEnter || ev.kind == keyEsc || (ev.kind == keyRune && ev.r == 'q') {
 			m.showDetail = false
+		}
+		return false
+	}
+
+	if m.showKill {
+		if ev.kind == keyCtrlC {
+			return true
+		}
+		if ev.kind == keyEsc {
+			m.showKill = false
+			return false
+		}
+		if ev.kind == keyRune {
+			switch ev.r {
+			case 'y', 'Y':
+				m.confirmKill()
+			case 'n', 'N':
+				m.showKill = false
+			}
 		}
 		return false
 	}
@@ -307,6 +399,12 @@ func (m *Model) handleKey(ev keyEvent) bool {
 		return true
 	case '?':
 		m.showHelp = true
+	case 'r':
+		if snap, err := m.collector.Collect(); err == nil {
+			m.applySnapshot(snap, m.collector.History())
+		} else {
+			m.err = err
+		}
 	case 'c':
 		m.treeMode = false
 		m.sortBy = sortCPU
@@ -339,6 +437,8 @@ func (m *Model) handleKey(ev keyEvent) bool {
 		m.searchTerm = ""
 		m.recompute()
 		m.resetSelection()
+	case 'K':
+		m.requestKill()
 	case 'k':
 		if m.selected > 0 {
 			m.selected--
@@ -665,6 +765,9 @@ func (m Model) View() string {
 	}
 	if m.showDetail {
 		return m.renderDetail()
+	}
+	if m.showKill {
+		return m.renderKillConfirm()
 	}
 	lines := make([]string, 0, m.height)
 	lines = append(lines, m.renderTitle())
@@ -1037,19 +1140,31 @@ func (m Model) renderFooter() string {
 	if m.err != nil {
 		return fitLine(" "+redStyle.Render("采集出错："+m.err.Error()), m.width)
 	}
+	if m.notice != "" {
+		st := greenStyle
+		if m.noticeErr {
+			st = redStyle.Bold(true)
+		}
+		return fitLine(" "+st.Render(m.notice), m.width)
+	}
 	parts := []string{
 		keyStyle.Render("/") + " 搜索",
 		keyStyle.Render("c") + " CPU",
 		keyStyle.Render("m") + " 内存",
-		keyStyle.Render("i") + " PID",
 		keyStyle.Render("f") + " 筛选",
+		keyStyle.Render("K") + " 结束",
 		keyStyle.Render("↑↓") + " 选择",
 		keyStyle.Render("←→") + " 命令",
-		keyStyle.Render("r") + " 刷新",
 		keyStyle.Render("?") + " 帮助",
 		keyStyle.Render("q") + " 退出",
 	}
-	if m.width >= 100 {
+	if m.width >= 90 {
+		parts = append(parts,
+			keyStyle.Render("i")+" PID",
+			keyStyle.Render("r")+" 刷新",
+		)
+	}
+	if m.width >= 110 {
 		parts = append(parts,
 			keyStyle.Render("Enter")+" 详情",
 			keyStyle.Render("t")+" 树",
@@ -1099,6 +1214,59 @@ func formatStartTime(t time.Time) string {
 	return t.Format("2006-01-02 15:04:05")
 }
 
+// renderKillConfirm 渲染结束进程确认面板（Y 确认 / N 取消，Y/N 不区分大小写；面板只显示大写）。
+func (m Model) renderKillConfirm() string {
+	lines := []string{
+		"",
+		" " + redStyle.Bold(true).Render("ztop 结束进程确认"),
+		" " + dimStyle.Render(strings.Repeat("─", m.width-2)),
+	}
+	valW := m.width - 16
+	if valW < 10 {
+		valW = 10
+	}
+	kv := func(k, v string) string {
+		return " " + dimStyle.Render(padCell(k, 8, false)) + " " + padCell(v, valW, false)
+	}
+	lines = append(lines,
+		kv("PID", strconv.Itoa(m.killPID)),
+		kv("进程名", m.killName),
+		kv("用户", m.killUser),
+		kv("CPU", fmt.Sprintf("%.1f%%", m.killCPU)),
+		kv("内存", m.killMem),
+		kv("信号", "SIGTERM (15)"),
+		"",
+		" "+dimStyle.Render("SIGTERM(15) 允许进程完成清理后退出，由进程自行决定如何响应。"),
+		"",
+		" "+headerStyle.Render("命令"),
+	)
+	cmdMax := m.height - 16
+	if cmdMax < 1 {
+		cmdMax = 1
+	}
+	if cmdMax > 4 {
+		cmdMax = 4
+	}
+	for i, l := range wrapByWidth(m.killCmd, m.width-3) {
+		if i >= cmdMax {
+			break
+		}
+		lines = append(lines, "   "+l)
+	}
+	lines = append(lines,
+		"",
+		" "+keyStyle.Render("Y")+" 确认   "+keyStyle.Render("N")+" 取消",
+	)
+	maxLines := m.height - 1
+	if len(lines) > maxLines {
+		lines = lines[:maxLines]
+	}
+	for i := range lines {
+		lines[i] = fitLine(lines[i], m.width)
+	}
+	return strings.Join(lines, "\n")
+}
+
 // renderDetail 渲染进程详情面板（Esc / Enter 返回）。
 func (m Model) renderDetail() string {
 	d := m.detail
@@ -1141,7 +1309,7 @@ func (m Model) renderDetail() string {
 			kv("监听端口", dashIfEmpty(portsText(d.Ports))),
 			kv("父进程", parent),
 			"",
-			" " + headerStyle.Render("命令行"),
+			" "+headerStyle.Render("命令行"),
 		)
 		for _, l := range wrapByWidth(p.Cmd, m.width-3) {
 			lines = append(lines, "   "+l)
@@ -1175,6 +1343,7 @@ func (m Model) renderHelp() string {
 		"   ← / →        左右滚动查看选中进程的完整命令",
 		"   Enter        查看选中进程详情（工作目录 / 端口 / 完整命令等）",
 		"   t            切换进程树视图（搜索 / 排序 / 筛选会自动返回列表）",
+		"   K            结束选中进程（大写 K 弹确认框，Y 确认 / N 取消，不区分大小写）",
 		"   PgUp / PgDn  翻页",
 		"   g / G        跳到顶部 / 底部",
 		"   Esc          清空搜索",
@@ -1183,7 +1352,8 @@ func (m Model) renderHelp() string {
 		"   q            退出",
 		"",
 		" " + headerStyle.Render("说明"),
-		"   · 只读模式：只查看，不会结束或修改任何进程",
+		"   · 结束进程：选中按大写 K 弹确认框，Y 确认、N/Esc 取消（Y/N 不分大小写），只发送 SIGTERM(15)",
+		"   · PID 1、内核线程、僵尸进程和 ztop 自身不可结束",
 		"   · 趋势区展示最近一段时间的 CPU / 内存 / 网络（每 " + formatInterval(m.interval) + "一个点，最多 60 点）",
 		"   · 颜色含义：绿 = 正常，黄 = 偏高，红 = 异常",
 		"   · 高占用筛选条件：CPU ≥ 30% 或 内存占比 ≥ 10%",

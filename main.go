@@ -9,7 +9,7 @@ import (
 )
 
 // version 是版本号唯一来源（发布时更新此处）。
-var version = "v0.1.7"
+var version = "v0.1.8"
 
 func main() {
 	versionFlag := flag.Bool("version", false, "显示版本号")
@@ -21,7 +21,7 @@ func main() {
 
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
-		fmt.Fprintf(out, "ztop %s · 中文终端进程与资源监控（只读）\n\n", version)
+		fmt.Fprintf(out, "ztop %s · 中文终端进程与资源监控\n\n", version)
 		fmt.Fprintf(out, "用法：\n  ztop [选项]\n\n选项：\n")
 		flag.PrintDefaults()
 	}

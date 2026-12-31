@@ -1,21 +1,21 @@
 # ztop
 
-中文终端进程与资源监控工具（只读），类 top 的中文交互界面：资源总览（CPU/内存/多分区磁盘/网络，含负载告警）、趋势图、进程搜索/排序/筛选、进程详情、监听端口、进程树。
+中文终端进程与资源监控工具，类 top 的中文交互界面：资源总览（CPU/内存/多分区磁盘/网络，含负载告警）、趋势图、进程搜索/排序/筛选、进程详情、监听端口、进程树、结束进程。
 
 ## 安装
 
 **RPM 系（BCLinux / openEuler / CentOS）**
 
 ```bash
-wget https://github.com/Beihuan1770/ztop/releases/download/v0.1.7/ztop-0.1.7-1.x86_64.rpm
-rpm -ivh ztop-0.1.7-1.x86_64.rpm
+wget https://github.com/Beihuan1770/ztop/releases/download/v0.1.8/ztop-0.1.8-1.x86_64.rpm
+rpm -ivh ztop-0.1.8-1.x86_64.rpm
 ```
 
 **Debian 系（Ubuntu / Debian）**
 
 ```bash
-wget https://github.com/Beihuan1770/ztop/releases/download/v0.1.7/ztop_0.1.7-1_amd64.deb
-apt install ./ztop_0.1.7-1_amd64.deb
+wget https://github.com/Beihuan1770/ztop/releases/download/v0.1.8/ztop_0.1.8-1_amd64.deb
+apt install ./ztop_0.1.8-1_amd64.deb
 ```
 
 非 root 用户请在命令前加 `sudo`。
@@ -27,15 +27,15 @@ apt install ./ztop_0.1.7-1_amd64.deb
 **RPM 系**
 
 ```bash
-wget https://github.com/Beihuan1770/ztop/releases/download/v0.1.7/ztop-0.1.7-1.x86_64.rpm
-rpm -Uvh ztop-0.1.7-1.x86_64.rpm
+wget https://github.com/Beihuan1770/ztop/releases/download/v0.1.8/ztop-0.1.8-1.x86_64.rpm
+rpm -Uvh ztop-0.1.8-1.x86_64.rpm
 ```
 
 **Debian 系**
 
 ```bash
-wget https://github.com/Beihuan1770/ztop/releases/download/v0.1.7/ztop_0.1.7-1_amd64.deb
-apt install ./ztop_0.1.7-1_amd64.deb
+wget https://github.com/Beihuan1770/ztop/releases/download/v0.1.8/ztop_0.1.8-1_amd64.deb
+apt install ./ztop_0.1.8-1_amd64.deb
 ```
 
 说明：`rpm -Uvh` 未安装时会安装，已安装旧版本时会直接升级；`apt install ./xxx.deb` 同样会覆盖升级。
@@ -80,6 +80,7 @@ ztop --version               # 显示版本号
 | `←` / `→` | 左右滚动查看选中进程的完整命令 |
 | `Enter` | 查看选中进程详情（工作目录 / 可执行文件 / 应用路径 / 监听端口 / 完整命令） |
 | `t` | 切换进程树视图（搜索 / 排序 / 筛选会自动返回列表） |
+| `K` | 结束选中进程（大写 K 弹确认框，`Y` 确认 / `N` 取消，不区分大小写；只发送 SIGTERM，PID 1 / 内核线程 / 僵尸进程 / ztop 自身不可结束） |
 | `PgUp` / `PgDn` | 翻页 |
 | `g` / `G` | 跳到顶部 / 底部 |
 | `Esc` | 清空搜索 |
@@ -87,4 +88,4 @@ ztop --version               # 显示版本号
 | `?` | 帮助 |
 | `q` | 退出 |
 
-只读模式：不会结束或修改任何进程。终端宽度 ≥ 110 列时列表显示「端口」列（监听中的 TCP 端口），较窄时可在详情面板中查看。
+结束进程需要两步确认：选中进程按大写 `K` → 确认框显示 `Y 确认   N 取消`（面板只显示大写，按键不区分大小写，`Esc` 也可取消）→ 按 `Y` 才真正发送 `SIGTERM(15)`。只发送 SIGTERM（允许进程清理后退出），不提供强杀；除结束进程外不做任何修改。终端宽度 ≥ 110 列时列表显示「端口」列（监听中的 TCP 端口），较窄时可在详情面板中查看。
